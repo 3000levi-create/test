@@ -13,7 +13,7 @@ Tests which telemetry records an illicit consent to a Microsoft Entra **agent id
 | A2 | Tenant-wide `User.Read` grant through Graph | Same result as admin consent, without a prompt |
 | A3 | Add a client secret to the blueprint | Lets the attacker act as its agents |
 | A4 | Create a child agent identity | New identity that inherits the consent |
-| A5 | Sign in as the child agent and call Graph once (403 expected) | Uses the access |
+| A5 | Sign in as the child agent, without a user, and call Graph once (403 expected) | Shows agent sign-in logging. It does not use the delegated consent, which needs a user token. |
 
 No mail or user data is read. The consent link returns no code or token, the secret stays in memory and is deleted when the attack ends, and cleanup deletes only this run's objects.
 
@@ -39,6 +39,18 @@ No mail or user data is read. The consent link returns no code or token, the sec
 For the realistic phishing case, where the blueprint belongs to another organisation, add `-PublisherTenantId <second tenant you own>`. Creation steps then show `OTHER TENANT`, because a victim never sees those logs.
 
 `Setup`, `Attack`, `Collect` and `Cleanup` can also be run one at a time. If a run is interrupted, run `Cleanup`.
+
+## Auth code test
+
+`Test-BlueprintAuthCode.ps1` is a separate, standalone test of one question: **if the blueprint principal holds a delegated permission, can its own redirect URI get a user token?** It compares the blueprint's link with an ordinary client app plus on-behalf-of (OBO).
+
+```powershell
+./Test-BlueprintAuthCode.ps1 -TenantId <guid> -TestUser <test user UPN>
+```
+
+You open three links in a private window as the test user. If Entra shows an error page instead of returning, paste its AADSTS code when asked. The answer is at the top of `runs/authcode-<id>/report.md`, with a query to find the sign-ins in your logs.
+
+It needs the account described above, plus consent to `Application.ReadWrite.All` for the management sign-in, because it registers a client app. While it runs, there is a tenant-wide `User.Read` grant on the test blueprint. Everything is deleted at the end.
 
 ## Read the result
 
@@ -76,7 +88,7 @@ Connect-MgGraph -Scopes AgentIdentityBlueprintPrincipal.Read.All
 - **Are inherited permissions visible?** Microsoft's concept page says not in the admin center or Graph, but the Graph beta reference has `inheritedOauth2PermissionGrants`. The report shows what that call returns. It covers tenant-wide grants only, not single-user consent.
 - **Can a user consent directly to a blueprint?** Microsoft's fleet guidance uses the child agent's client ID, while its inheritance page describes consent on the blueprint principal. If A1 fails, note the AADSTS code.
 
-Not covered: an agent using a signed-in user's token (on-behalf-of), agent user accounts, and application permissions.
+Not covered: agent user accounts and application permissions. On-behalf-of is covered only by the auth code test, with tenant-wide consent.
 
 ## Sources
 
