@@ -1,0 +1,20 @@
+// Sequence: a blueprint principal receives consent, then a child agent of it is created within 24 hours.
+// Joins on blueprintId or, if that field is missing from your workspace, on the creating app.
+let Window = 24h;
+let Consents = AuditLogs
+    | where TimeGenerated > ago(2d) and OperationName startswith "Consent to application" and Result == "success"
+    | mv-expand Target = TargetResources
+    | project ConsentTime = TimeGenerated, PrincipalId = tostring(Target.id), PrincipalName = tostring(Target.displayName),
+              ConsentBy = tostring(InitiatedBy.user.userPrincipalName), BlueprintId = tostring(Target.blueprintId);
+let NewAgents = AuditLogs
+    | where TimeGenerated > ago(2d) and OperationName == "Add service principal"
+    | mv-expand Target = TargetResources
+    | where tostring(Target.agentType) == "agenticAppInstance"
+    | project AgentTime = TimeGenerated, AgentId = tostring(Target.id), AgentName = tostring(Target.displayName),
+              AgentBlueprintId = tostring(Target.blueprintId), CreatorId = tostring(InitiatedBy.app.servicePrincipalId);
+union
+    (Consents | join kind=inner NewAgents on $left.PrincipalId == $right.CreatorId),
+    (Consents | where isnotempty(BlueprintId) | join kind=inner NewAgents on $left.BlueprintId == $right.AgentBlueprintId)
+| where AgentTime between (ConsentTime .. (ConsentTime + Window))
+| summarize AgentTime = min(AgentTime), Agents = make_set(AgentName), AgentIds = make_set(AgentId)
+    by ConsentTime, ConsentBy, PrincipalName, PrincipalId

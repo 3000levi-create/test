@@ -1,0 +1,24 @@
+// Permission granted to a blueprint principal through Graph, which shows no consent prompt.
+// The audit target may be the resource API, so match blueprint IDs anywhere in the record.
+let KnownBlueprintIds = dynamic([]);
+let RecentBlueprintIds = toscalar(AuditLogs
+    | where TimeGenerated > ago(90d) and OperationName == "Add service principal"
+    | mv-expand Target = TargetResources
+    | where tostring(Target.agentType) == "agentIdentityBlueprintPrincipal"
+    | summarize make_set(tostring(Target.id), 5000));
+let BlueprintIds = array_concat(KnownBlueprintIds, coalesce(RecentBlueprintIds, dynamic([])));
+AuditLogs
+| where TimeGenerated > ago(2h)
+| where OperationName in ("Add delegated permission grant", "Add app role assignment to service principal")
+| extend Raw = tostring(TargetResources)
+| where Raw has_any (BlueprintIds) or Raw has "agentIdentityBlueprintPrincipal"
+| mv-expand Target = TargetResources
+| mv-expand Prop = Target.modifiedProperties
+| extend PropName = tostring(Prop.displayName), PropValue = trim('"', tostring(Prop.newValue))
+| where isnotempty(PropName)
+| summarize Changes = make_bag(bag_pack(PropName, PropValue)), Targets = make_set(tostring(Target.displayName))
+    by TimeGenerated, OperationName, Result, CorrelationId,
+       Actor = coalesce(tostring(InitiatedBy.user.userPrincipalName), tostring(InitiatedBy.app.displayName))
+| extend Permission = coalesce(tostring(Changes["DelegatedPermissionGrant.Scope"]), tostring(Changes["AppRole.Value"])),
+         ConsentType = tostring(Changes["DelegatedPermissionGrant.ConsentType"])
+| project TimeGenerated, OperationName, Result, Actor, Permission, ConsentType, Targets, Changes, CorrelationId

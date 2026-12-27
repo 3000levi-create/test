@@ -1,0 +1,25 @@
+// Consent granted to an agent identity blueprint principal.
+// Suggested: run every hour over the last 2 hours. Severity: Medium, High when RiskyScope and IsAdminConsent.
+// KnownBlueprintIds: blueprint principal object IDs older than the lookback (README shows how to list them).
+let KnownBlueprintIds = dynamic([]);
+let RiskyScopes = dynamic(["Mail.", "Files.", "Sites.", "Chat.", "ChannelMessage.", "Notes.", "Directory.", "offline_access"]);
+let RecentBlueprintIds = AuditLogs
+    | where TimeGenerated > ago(90d) and OperationName == "Add service principal"
+    | mv-expand Target = TargetResources
+    | where tostring(Target.agentType) == "agentIdentityBlueprintPrincipal"
+    | distinct tostring(Target.id);
+AuditLogs
+| where TimeGenerated > ago(2h)
+| where OperationName startswith "Consent to application"
+| mv-expand Target = TargetResources
+| extend PrincipalId = tostring(Target.id), PrincipalName = tostring(Target.displayName), AgentType = tostring(Target.agentType)
+| where AgentType in ("agentIdentityBlueprintPrincipal", "agenticApp", "agenticAppInstance")
+    or PrincipalId in (RecentBlueprintIds)
+    or PrincipalId in (KnownBlueprintIds)
+| mv-apply Prop = Target.modifiedProperties on (
+    summarize Permissions = take_anyif(tostring(Prop.newValue), tostring(Prop.displayName) == "ConsentAction.Permissions"),
+              AdminConsent = take_anyif(tostring(Prop.newValue), tostring(Prop.displayName) == "ConsentContext.IsAdminConsent")
+  )
+| extend IsAdminConsent = AdminConsent has "true", RiskyScope = Permissions has_any (RiskyScopes)
+| extend Actor = tostring(InitiatedBy.user.userPrincipalName), ActorIp = tostring(InitiatedBy.user.ipAddress)
+| project TimeGenerated, Result, Actor, ActorIp, PrincipalName, PrincipalId, AgentType, IsAdminConsent, RiskyScope, Permissions, CorrelationId

@@ -1,0 +1,11 @@
+// Which tables have data in the last 7 days, and is agent information present in them?
+// A table with no row in the output is empty or not collected.
+let Since = ago(7d);
+union isfuzzy=true
+    (AuditLogs | where TimeGenerated > Since | summarize Records = count(), AgentRecords = countif(tostring(TargetResources) has_any ("agenticApp", "agenticAppInstance", "agentIdentityBlueprintPrincipal", "agentIDuser")), Latest = max(TimeGenerated) | extend Table = "AuditLogs"),
+    (SigninLogs | where TimeGenerated > Since | summarize Records = count(), AgentRecords = countif(tostring(column_ifexists("Agent", "")) has "agentic"), Latest = max(TimeGenerated) | extend Table = "SigninLogs"),
+    (AADNonInteractiveUserSignInLogs | where TimeGenerated > Since | summarize Records = count(), AgentRecords = countif(tostring(column_ifexists("Agent", "")) has "agentic"), Latest = max(TimeGenerated) | extend Table = "AADNonInteractiveUserSignInLogs"),
+    (AADServicePrincipalSignInLogs | where TimeGenerated > Since | summarize Records = count(), AgentRecords = countif(tostring(column_ifexists("Agent", "")) has "agentic"), Latest = max(TimeGenerated) | extend Table = "AADServicePrincipalSignInLogs"),
+    (MicrosoftGraphActivityLogs | where TimeGenerated > Since | summarize Records = count(), Latest = max(TimeGenerated) | extend Table = "MicrosoftGraphActivityLogs")
+| where Records > 0
+| project Table, Records, AgentRecords, Latest
