@@ -48,9 +48,17 @@ For the realistic phishing case, where the blueprint belongs to another organisa
 ./Test-BlueprintAuthCode.ps1 -TenantId <guid> -TestUser <test user UPN>
 ```
 
+For the third-party case, create the blueprint and client app in tenant A and let a user in tenant B consent:
+
+```powershell
+./Test-BlueprintAuthCode.ps1 -PublisherTenantId <tenant A> -TenantId <tenant B> -TestUser <user in tenant B>
+```
+
+This mode also tests whether **one user's consent** is enough for a child agent. If not, it adds a tenant-wide `User.Read` grant in tenant B and tries again. You need an admin account in both tenants. Codes return to `localhost` on your machine, which stands in for the publisher's server.
+
 You open three links in a private window as the test user. If Entra shows an error page instead of returning, paste its AADSTS code when asked. The answer is at the top of `runs/authcode-<id>/report.md`, with a query to find the sign-ins in your logs.
 
-It needs the account described above, plus consent to `Application.ReadWrite.All` for the management sign-in, because it registers a client app. While it runs, there is a tenant-wide `User.Read` grant on the test blueprint. Everything is deleted at the end.
+It needs the account described above, plus consent to `Application.ReadWrite.All` for the management sign-in, because it registers a client app. With one tenant, there is a tenant-wide `User.Read` grant on the test blueprint while it runs. Everything is deleted at the end.
 
 ## Read the result
 
@@ -88,7 +96,7 @@ Connect-MgGraph -Scopes AgentIdentityBlueprintPrincipal.Read.All
 - **Are inherited permissions visible?** Microsoft's concept page says not in the admin center or Graph, but the Graph beta reference has `inheritedOauth2PermissionGrants`. The report shows what that call returns. It covers tenant-wide grants only, not single-user consent.
 - **Can a user consent directly to a blueprint?** Microsoft's fleet guidance uses the child agent's client ID, while its inheritance page describes consent on the blueprint principal. If A1 fails, note the AADSTS code.
 
-Not covered: agent user accounts and application permissions. On-behalf-of is covered only by the auth code test, with tenant-wide consent.
+Not covered: agent user accounts and application permissions. On-behalf-of is covered only by the auth code test.
 
 ## Sources
 
