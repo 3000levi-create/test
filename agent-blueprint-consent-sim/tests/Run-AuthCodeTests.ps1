@@ -48,7 +48,7 @@ function global:Invoke-MgGraphRequest {
         'GET .*filter=appId' { return [pscustomobject]@{ value = @([pscustomobject]@{ id = 'graph-sp'; oauth2PermissionScopes = @([pscustomobject]@{ id = 'ur'; value = 'User.Read' }) }) } }
         'POST .*/applications/$' { $f.bpApp = 'app-bp'; $f.bpName = $b.displayName; $f.audience = $b.signInAudience; return [pscustomobject]@{ id = New-Obj; appId = 'app-bp' } }
         'POST .*/applications$' { return [pscustomobject]@{ id = New-Obj; appId = 'app-client' } }
-        'POST .*/(serviceprincipals/microsoft.*|servicePrincipals)$' { if ($f.opt['failClientSp'] -and $Uri -match 'servicePrincipals$') { throw '500 boom' }; return [pscustomobject]@{ id = New-Obj } }
+        'POST .*/(serviceprincipals/microsoft.*|servicePrincipals)$' { if ($f.opt['failClientSp'] -and $Uri -match 'servicePrincipals$') { throw '500 boom' }; $x = New-Obj; if ($Uri -like '*BlueprintPrincipal') { $f.bpSpTenant = $f.ctx.TenantId }; if ($Uri -like '*agentIdentity') { $f.childBy = 'admin' }; return [pscustomobject]@{ id = $x } }
         'POST .*/oauth2PermissionGrants' { $id = "g-$(++$f.n)"; $f.grants[$id] = $b; return [pscustomobject]@{ id = $id } }
         'POST .*/addPassword' { return [pscustomobject]@{ secretText = 'TOPSECRET' } }
         '(PATCH|POST .*inheritablePermissions)' { return }
@@ -59,8 +59,13 @@ function global:Invoke-MgGraphRequest {
     throw "No fake route for $Method $Uri"
 }
 function global:Invoke-RestMethod {
-    param($Method, $Uri, $Body, $ContentType)
+    param($Method, $Uri, $Body, $ContentType, $Headers)
     $f = $global:F
+    if ($Uri -match 'agentIdentity$') {
+        if ($f.opt['bpCannotCreate']) { throw '403 Authorization_RequestDenied' }
+        $f.childBy = 'blueprint'; $id = "id-$(++$f.n)"; $f.objs[$id] = ($Body | ConvertFrom-Json).displayName; $f.where[$id] = $f.userTenant
+        return [pscustomobject]@{ id = $id }
+    }
     if ($Body.grant_type -eq 'authorization_code') {
         $h = [Convert]::ToBase64String([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($Body.code_verifier))).TrimEnd('=').Replace('+', '-').Replace('/', '_')
         if ($f.challenge[$Body.code] -cne $h) { throw 'AADSTS50148: PKCE mismatch' }
@@ -79,7 +84,7 @@ $script:port = 18400
 function Run([hashtable]$opt, $timeout = 20) {
     Reset $opt
     $F.cross = [bool]$opt['cross']; $F.userTenant = $Tgt; $F.links = @()
-    $extra = if ($opt['cross']) { @{ PublisherTenantId = $Pub } } else { @{} }
+    $extra = if ($opt['cross']) { @{ PublisherTenantId = $Pub; UseTenantBAdmin = [bool]$opt['admin'] } } else { @{} }
     $script:err = $null
     try { & $sut -TenantId $Tgt -TestUser 'alex@test' @extra -OutDir $Out -Port ($script:port++) -LinkTimeoutSeconds $timeout *> $null } catch { $script:err = $_ }
     $script:rep = Get-Content "$Out/*/report.md" -Raw -ErrorAction SilentlyContinue
@@ -116,12 +121,19 @@ Assert (-not $err) "no error $err"
 Assert ($F.audience -eq 'AzureADMultipleOrgs' -and -not ($F.links | Where-Object { $_ -ne $Tgt })) 'multitenant blueprint, links target tenant B'
 Assert ((Row 5) -match 'WORKED' -and $rep -match "one user's consent was enough" -and -not (Row 6)) 'answer reported without a tenant-wide grant'
 Assert ($rep -match 'Principal \(User.Read\)') 'consent found in tenant B'
+Assert ($F.bpSpTenant -eq $Pub -and $F.childBy -eq 'blueprint') 'principal created in tenant A, child created by the blueprint'
 Assert ($clean -and -not $leak) 'both tenants cleaned, nothing sensitive on disk'
 '8. Two tenants, admin grant needed' | Out-Host
 Run @{ cross = $true; needsAdmin = $true }
+Assert ((Row 5) -match 'FAILED' -and -not (Row 6)) 'no admin grant in tenant B unless asked'
+Run @{ cross = $true; needsAdmin = $true; admin = $true; bpCannotCreate = $true }
+Assert ($F.childBy -eq 'admin' -and $rep -match 'tenant B admin created it instead') 'admin creates the child when asked'
 Assert ((Row 5) -match 'FAILED' -and (Row 6) -match 'AS DOCUMENTED' -and $rep -match 'but a tenant-wide admin grant was') 'falls back to check 6'
 Assert $clean 'both tenants cleaned'
-'9. Two tenants, consent blocked' | Out-Host
+'9. Two tenants, blueprint cannot create a child' | Out-Host
+Run @{ cross = $true; bpCannotCreate = $true }
+Assert ((Row 5) -match 'INCONCLUSIVE.*no child agent' -and $rep -match 'could not create it \(403' -and $clean) 'reported, not done by the admin'
+'10. Two tenants, consent blocked' | Out-Host
 Run @{ cross = $true; noConsent = $true }
 Assert ($rep -match 'not created, so consent did not go through' -and (Row 5) -match 'INCONCLUSIVE') 'blocked consent is not a result'
 Assert ($clean -and -not $err) 'both tenants cleaned'

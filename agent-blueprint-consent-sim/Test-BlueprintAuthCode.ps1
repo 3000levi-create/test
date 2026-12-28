@@ -13,9 +13,10 @@
     5  Child agent exchanges that token     Expected: GET /me returns the test user.
 
   The only user data read is the test user's own ID. Tokens and secrets stay in memory. Objects are deleted at the end.
-  Two tenants (-PublisherTenantId): the blueprint and client app are created in tenant A and the test user in tenant B
-  consents through the links. Check 5 then relies on that user's consent alone. If it fails, check 6 repeats it after a
-  tenant-wide grant in tenant B. Redirect URIs always point to localhost, so codes come back to this script.
+  Two tenants (-PublisherTenantId): the blueprint, its principal and the client app are created in tenant A. Tenant B is
+  used only for the test user's consent and sign-in. Consent makes Entra add principals for both apps in tenant B, and
+  the blueprint then creates a child agent there with its own credential. The tenant B admin sign-in is used to confirm
+  the tenant, look up what consent created, and clean up. Redirect URIs always point to localhost, so codes come back to this script.
 
   Run it only in tenants you are authorised to test. You must be able to sign in as an admin of each one.
 
@@ -41,6 +42,9 @@ param(
     [ValidateRange(1024, 65535)][int]$Port = 8400,
     [int]$LinkTimeoutSeconds = 180,
     [string]$OutDir = (Join-Path $PSScriptRoot 'runs'),
+    # Two tenants only: if the blueprint cannot create the child agent, or the user's consent is not enough, let the
+    # tenant B admin create the agent and add a tenant-wide User.Read grant.
+    [Parameter(ParameterSetName = 'Test')][switch]$UseTenantBAdmin,
     [switch]$Force
 )
 Set-StrictMode -Version 3
@@ -53,7 +57,8 @@ $Login = "https://login.microsoftonline.com/$TenantId/oauth2/v2.0"
 $Redirect = @{ blueprint = "http://localhost:$Port/blueprint"; client = "http://localhost:$Port/client" }
 $Cross = $PSBoundParameters.ContainsKey('PublisherTenantId') -and $PublisherTenantId -ne $TenantId
 $PublisherScopes = @('User.Read', 'Directory.Read.All', 'Application.ReadWrite.All', 'AgentIdentityBlueprint.Create', 'AgentIdentityBlueprint.AddRemoveCreds.All',
-    'AgentIdentityBlueprint.UpdateAuthProperties.All', 'AgentIdentityBlueprint.DeleteRestore.All')
+    'AgentIdentityBlueprint.UpdateAuthProperties.All', 'AgentIdentityBlueprint.DeleteRestore.All',
+    'AgentIdentityBlueprintPrincipal.Create', 'AgentIdentityBlueprintPrincipal.DeleteRestore.All')
 $UserTenantScopes = @('User.Read', 'Directory.Read.All', 'Application.ReadWrite.All', 'DelegatedPermissionGrant.ReadWrite.All', 'AgentIdentityBlueprintPrincipal.Create',
     'AgentIdentityBlueprintPrincipal.DeleteRestore.All', 'AgentIdentity.Create.All', 'AgentIdentity.DeleteRestore.All')
 
@@ -223,6 +228,7 @@ function Remove-Objects($O) {
     # Runs even if the step above failed: deleting the blueprint also ends its secret.
     try {
         Connect-Publisher $O.publisher
+        if ($O['publisherPrincipal']) { Remove-Item1 'Blueprint principal (tenant A)' "servicePrincipals/$($O.publisherPrincipal)" '/microsoft.graph.agentIdentityBlueprintPrincipal' }
         if ($O.blueprint) { Remove-Item1 'Blueprint' "applications/$($O.blueprint)" '/microsoft.graph.agentIdentityBlueprint' }
         if ($O.client) { Remove-Item1 'Client app' "applications/$($O.client)" '' }
     }
@@ -247,9 +253,9 @@ Connect-UserTenant
 $user = Invoke-Graph GET "$V1/users/$([uri]::EscapeDataString($TestUser))?`$select=id"
 $admin = Invoke-Graph GET "$V1/me?`$select=id"
 if ($Cross) {
-    Confirm-Tenant 'Tenant B (user)' 'The test user will consent here. A child agent and, if needed, a tenant-wide User.Read grant are created.'
+    Confirm-Tenant 'Tenant B (user)' "The test user consents here. That creates principals for the two test apps, and the blueprint adds a child agent.$(if ($UseTenantBAdmin) { ' If needed, the admin adds a tenant-wide User.Read grant.' })"
     Connect-Publisher $publisher
-    Confirm-Tenant 'Tenant A (publisher)' 'A multitenant test blueprint and client app are created here.'
+    Confirm-Tenant 'Tenant A (publisher)' 'A multitenant test blueprint, its principal and a client app are created here.'
 }
 else { Confirm-Tenant 'Tenant' 'This creates a test blueprint, a client app and a tenant-wide User.Read grant.' }
 
@@ -257,15 +263,22 @@ $run = "authcode-$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
 $dir = Join-Path $OutDir $run
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
 $script:ObjPath = Join-Path $dir 'objects.json'
-$script:Obj = [ordered]@{ tenant = "$TenantId"; publisher = $publisher; blueprint = $null; blueprintAppId = $null; principal = $null; child = $null; childAppId = $null; client = $null; clientAppId = $null; clientPrincipal = $null; grants = @() }
+$script:Obj = [ordered]@{ tenant = "$TenantId"; publisher = $publisher; blueprint = $null; blueprintAppId = $null; publisherPrincipal = $null; principal = $null; child = $null; childAppId = $null; client = $null; clientAppId = $null; clientPrincipal = $null; grants = @() }
 $o = $script:Obj
 $secret = $tc = $null
 $consentNote = $null
 $name = "$Prefix-$run"
 
-function New-Child {
+# -AsBlueprint uses the blueprint's own credential in the user's tenant instead of the signed-in admin.
+function New-Child([switch]$AsBlueprint) {
     $body = @{ displayName = "$name-agent"; agentIdentityBlueprintId = $bp.appId; 'sponsors@odata.bind' = $sponsor }
-    $child = Invoke-Graph POST "$V1/servicePrincipals/microsoft.graph.agentIdentity" $body 6
+    $uri = "$V1/servicePrincipals/microsoft.graph.agentIdentity"
+    if ($AsBlueprint) {
+        $x = Request-Token @{ client_id = $bp.appId; client_secret = $secret; grant_type = 'client_credentials'; scope = 'https://graph.microsoft.com/.default' } 6
+        if (-not $x.token) { throw $x.error }
+        $child = Invoke-RestMethod -Method POST -Uri $uri -Headers @{ Authorization = "Bearer $($x.token)"; 'OData-Version' = '4.0' } -ContentType 'application/json' -Body ($body | ConvertTo-Json)
+    }
+    else { $child = Invoke-Graph POST $uri $body 6 }
     $o.child = $child.id
     $o.childAppId = if (Get-Prop $child 'appId') { $child.appId } else { $child.id }
     Save-Objects
@@ -288,7 +301,7 @@ function Invoke-Obo([int]$N, [string]$Check, [string]$Expected, [string]$OkVerdi
 try {
     Write-Host 'Creating test objects ...'
     $audience = if ($Cross) { 'AzureADMultipleOrgs' } else { 'AzureADMyOrg' }
-    $sponsor = @("$V1/users/$($admin.id)")   # child agent, in the user's tenant
+    $sponsor = @("$V1/users/$(if ($Cross) { $user.id } else { $admin.id })")   # the child agent's sponsor must be in its own tenant
     $pubSponsor = @("$V1/users/$((Invoke-Graph GET "$V1/me?`$select=id").id)")
     $bp = Invoke-Graph POST "$V1/applications/" @{ '@odata.type' = 'Microsoft.Graph.AgentIdentityBlueprint'; displayName = $name; signInAudience = $audience; 'sponsors@odata.bind' = $pubSponsor; 'owners@odata.bind' = $pubSponsor }
     $o.blueprint = $bp.id; $o.blueprintAppId = $bp.appId; Save-Objects
@@ -310,7 +323,8 @@ try {
         requiredResourceAccess = @(@{ resourceAppId = $bp.appId; resourceAccess = @(@{ id = $scopeId; type = 'Scope' }) }) }
     $o.client = $client.id; $o.clientAppId = $client.appId; Save-Objects
 
-    if (-not $Cross) {
+    if ($Cross) { $o.publisherPrincipal = (Invoke-Graph POST "$V1/serviceprincipals/microsoft.graph.agentIdentityBlueprintPrincipal" @{ appId = $bp.appId } 6).id; Save-Objects }
+    else {
         $o.principal = (Invoke-Graph POST "$V1/serviceprincipals/microsoft.graph.agentIdentityBlueprintPrincipal" @{ appId = $bp.appId } 6).id; Save-Objects
         # The condition under test: a delegated permission on the blueprint principal.
         $o.grants += (Invoke-Graph POST "$V1/oauth2PermissionGrants" @{ clientId = $o.principal; consentType = 'AllPrincipals'; resourceId = $graphSp.id; scope = 'User.Read' } 6).id; Save-Objects
@@ -382,13 +396,19 @@ try {
         Find-Principals $o; Save-Objects
         if ($o.principal) {
             $found = @(Get-ConsentGrants $o.principal)
-            $consentNote = "Blueprint principal in tenant B: created. Grants after the links: $(if ($found) { ($found | ForEach-Object { "$($_.consentType) ($("$($_.scope)".Trim()))" }) -join '; ' } else { 'none' })."
-            try { New-Child; Start-Sleep -Seconds 30 } catch { Write-Warning "Could not create a child agent: $_" }
+            $consentNote = "Blueprint principal in tenant B: created by the consent. Grants after the links: $(if ($found) { ($found | ForEach-Object { "$($_.consentType) ($("$($_.scope)".Trim()))" }) -join '; ' } else { 'none' })."
+            try { New-Child -AsBlueprint; $consentNote += ' Child agent: created by the blueprint itself, with no tenant B admin.' }
+            catch {
+                $consentNote += " Child agent: the blueprint could not create it ($(("$_" -split '[\r\n]')[0]))."
+                if ($UseTenantBAdmin) { New-Child; $consentNote += ' The tenant B admin created it instead.' }
+                else { Write-Warning 'The blueprint could not create a child agent. Add -UseTenantBAdmin to let the tenant B admin do it.' }
+            }
+            Start-Sleep -Seconds 30
         }
         else { $found = @(); $consentNote = 'Blueprint principal in tenant B: not created, so consent did not go through.' }
         $userOnly = $found -and -not @($found | Where-Object { $_.consentType -eq 'AllPrincipals' })
         Invoke-Obo 5 "Child agent uses the user's own consent (OBO), GET /me" 'Not documented' $(if ($userOnly) { 'WORKED' } else { 'INCONCLUSIVE' }) $(if ($userOnly) { 'FAILED' } else { 'INCONCLUSIVE' })
-        if (($script:Results | Where-Object N -EQ 5).Verdict -eq 'FAILED') {
+        if ($UseTenantBAdmin -and ($script:Results | Where-Object N -EQ 5).Verdict -eq 'FAILED') {
             $graphB = @((Invoke-Graph GET "$V1/servicePrincipals?`$filter=appId eq '$GraphAppId'&`$select=id").value)[0]
             $o.grants += (Invoke-Graph POST "$V1/oauth2PermissionGrants" @{ clientId = $o.principal; consentType = 'AllPrincipals'; resourceId = $graphB.id; scope = 'User.Read' }).id; Save-Objects
             Start-Sleep -Seconds 60
@@ -405,9 +425,9 @@ try {
     }
     $v5 = ($script:Results | Where-Object N -EQ 5).Verdict
     if ($v5 -eq 'WORKED') { $answer += " The separate client app plus OBO reached Graph as the user, and one user's consent was enough." }
-    elseif ($v5 -eq 'FAILED') { $answer += " One user's consent was not enough for the child agent$(if (($script:Results | Where-Object N -EQ 6).Verdict -eq 'AS DOCUMENTED') { ', but a tenant-wide admin grant was' })." }
+    elseif ($v5 -eq 'FAILED') { $answer += " One user's consent was not enough for the child agent$(if (@($script:Results | Where-Object { $_.N -eq 6 -and $_.Verdict -eq 'AS DOCUMENTED' })) { ', but a tenant-wide admin grant was' })." }
     if ($v5 -eq 'AS DOCUMENTED') { $answer += ' The separate client app plus OBO did reach Graph as the user, so the permission itself was working.' }
-    $scenario = if ($Cross) { "Blueprint and client app in tenant A ($publisher). User, consent and child agent in tenant B ($TenantId)." } else { "One tenant ($TenantId)." }
+    $scenario = if ($Cross) { "Blueprint, its principal and the client app in tenant A ($publisher). User consent in tenant B ($TenantId)." } else { "One tenant ($TenantId)." }
     $md = @("# Can a blueprint with a delegated permission get a user token through its redirect URI?", '', "**$answer**", '', "$scenario $consentNote".Trim(), '', '| # | Check | Expected | Result | Observed | UTC |', '|---|---|---|---|---|---|')
     $md += $script:Results | ForEach-Object { "| $($_.N) | $($_.Check) | $($_.Expected) | $($_.Verdict) | $($_.Observed -replace '\|', '/' -replace '[\r\n]+', ' ') | $($_.StartUtc) to $($_.EndUtc) |" }
     $ids = @($bp.appId, $client.appId, $o.childAppId | Where-Object { $_ } | ForEach-Object { "'$_'" }) -join ', '

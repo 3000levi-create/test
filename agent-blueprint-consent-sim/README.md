@@ -48,13 +48,13 @@ For the realistic phishing case, where the blueprint belongs to another organisa
 ./Test-BlueprintAuthCode.ps1 -TenantId <guid> -TestUser <test user UPN>
 ```
 
-For the third-party case, create the blueprint and client app in tenant A and let a user in tenant B consent:
+For the third-party case, the blueprint, its principal and the client app are created in tenant A, and a user in tenant B consents:
 
 ```powershell
 ./Test-BlueprintAuthCode.ps1 -PublisherTenantId <tenant A> -TenantId <tenant B> -TestUser <user in tenant B>
 ```
 
-This mode also tests whether **one user's consent** is enough for a child agent. If not, it adds a tenant-wide `User.Read` grant in tenant B and tries again. You need an admin account in both tenants. Codes return to `localhost` on your machine, which stands in for the publisher's server.
+This mode also tests whether **one user's consent** is enough for a child agent. Consent makes Entra create principals for both apps in tenant B, and the blueprint then creates a child agent there with its own secret. The tenant B admin is used only to confirm the tenant, read the consent grants and clean up. Add `-UseTenantBAdmin` to let that admin create the agent, or add a tenant-wide `User.Read` grant, if those steps fail. Codes return to `localhost` on your machine, which stands in for the publisher's server.
 
 You open three links in a private window as the test user. If Entra shows an error page instead of returning, paste its AADSTS code when asked. The answer is at the top of `runs/authcode-<id>/report.md`, with a query to find the sign-ins in your logs.
 
