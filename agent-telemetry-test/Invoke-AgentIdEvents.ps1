@@ -18,14 +18,26 @@ $redirect = 'http://localhost:8400/'
 $name = "TEST-AgentLog-$(Get-Date -Format yyyyMMddHHmmss)"
 $rows = New-Object System.Collections.ArrayList
 $csvOptions = @{}; if ($PSVersionTable.PSVersion.Major -lt 6) { $csvOptions.NoTypeInformation = $true }
-$bp = $sp = $agent = $user = $group = $secret = $t1 = $null
+$bp = $sp = $agent = $agent2 = $user = $group = $secret = $t1 = $null
 
 function Graph($Method, $Path, $Body) {
     $p = @{ Method = $Method; Uri = "$graph/$Path"; Headers = @{ 'OData-Version' = '4.0' } }
     if ($Body) { $p.Body = $Body | ConvertTo-Json -Depth 10; $p.ContentType = 'application/json' }
     Invoke-MgGraphRequest @p
 }
+function New-Agent($DisplayName) {
+    $me = "$graph/users/$((Graph GET 'me?$select=id').id)"
+    $new = Graph POST 'servicePrincipals/microsoft.graph.agentIdentity' @{ displayName = $DisplayName; agentIdentityBlueprintId = $bp.appId; 'sponsors@odata.bind' = @($me) }
+    $appId = $new.appId; if (-not $appId) { $appId = $new.id }
+    @{ id = $new.id; appId = $appId }
+}
 function Get-Token($Body) { (Invoke-RestMethod -Method POST -Uri "$login/oauth2/v2.0/token" -Body $Body).access_token }
+function Get-T1($For) { Get-Token @{ client_id = $bp.appId; client_secret = $secret; scope = 'api://AzureADTokenExchange/.default'; fmi_path = $For.appId; grant_type = 'client_credentials' } }
+function Get-AgentToken($For) {
+    Get-Token @{ client_id = $For.appId; client_assertion = (Get-T1 $For); client_assertion_type = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
+        scope = 'https://graph.microsoft.com/.default'; grant_type = 'client_credentials' }
+}
+function Read-TestUser($As) { [void](Invoke-RestMethod -Uri "$graph/users/$($user.id)?`$select=id" -Headers @{ Authorization = "Bearer $(Get-AgentToken $As)" }) }
 
 # Short error text, with anything that looks like a token or the test secret removed
 function Get-ErrorText($Err) {
@@ -96,7 +108,7 @@ Connect-MgGraph -TenantId $TenantId -ContextScope Process -NoWelcome -Scopes @(
     'Group.ReadWrite.All', 'User.ReadWrite.All')
 $context = Get-MgContext
 if ("$($context.TenantId)" -ne "$TenantId") { throw 'Signed in to the wrong tenant.' }
-Write-Host "Tenant $TenantId, account $($context.Account). Test objects: $name. Takes about 15 to 20 minutes.`n"
+Write-Host "Tenant $TenantId, account $($context.Account). Test objects: $name. Takes about 20 minutes.`n"
 
 # Correct for a wrong clock on this computer, so that times match the logs
 $clockOffset = [TimeSpan]::Zero
@@ -129,10 +141,7 @@ try {
         @{ id = $sp.id; appId = $bp.appId }
     }
     Invoke-TestEvent '3' 'Agent identity created' AuditLogs 'Add service principal' -Documented -Requires $sp -Action {
-        $me = "$graph/users/$((Graph GET 'me?$select=id').id)"
-        $new = Graph POST 'servicePrincipals/microsoft.graph.agentIdentity' @{ displayName = "$name-agent"; agentIdentityBlueprintId = $bp.appId; 'sponsors@odata.bind' = @($me) }
-        $appId = $new.appId; if (-not $appId) { $appId = $new.id }
-        $script:agent = @{ id = $new.id; appId = $appId }
+        $script:agent = New-Agent "$name-agent"
         $script:agent
     }
 
@@ -200,14 +209,11 @@ try {
     }
 
     # 12 Agent signs in and reads one user
-    $getT1 = { Get-Token @{ client_id = $bp.appId; client_secret = $secret; scope = 'api://AzureADTokenExchange/.default'; fmi_path = $agent.appId; grant_type = 'client_credentials' } }
-    $getAgentToken = { Get-Token @{ client_id = $agent.appId; client_assertion = (& $getT1); client_assertion_type = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
-        scope = 'https://graph.microsoft.com/.default'; grant_type = 'client_credentials' } }
     $canSignIn = $agent -and $secret
-    Invoke-TestEvent '12a' 'Blueprint gets a token for the agent' ServicePrincipalSignInLogs 'Sign-in' -Requires $canSignIn -ObjectId $sp.id -AppId $bp.appId -Action { [void](& $getT1) }
-    Invoke-TestEvent '12b' 'Agent signs in as itself' ServicePrincipalSignInLogs 'Sign-in' -Requires $canSignIn -ObjectId $agent.id -AppId $agent.appId -Action { [void](& $getAgentToken) }
+    Invoke-TestEvent '12a' 'Blueprint gets a token for the agent' ServicePrincipalSignInLogs 'Sign-in' -Requires $canSignIn -ObjectId $sp.id -AppId $bp.appId -Action { [void](Get-T1 $agent) }
+    Invoke-TestEvent '12b' 'Agent signs in as itself' ServicePrincipalSignInLogs 'Sign-in' -Requires $canSignIn -ObjectId $agent.id -AppId $agent.appId -Action { [void](Get-AgentToken $agent) }
     Invoke-TestEvent '12c' 'Agent reads one user from Graph' MicrosoftGraphActivityLogs 'GET /users/{id}' -Requires ($canSignIn -and $user) -ObjectId $user.id -AppId $agent.appId -Action {
-        [void](Invoke-RestMethod -Uri "$graph/users/$($user.id)?`$select=id" -Headers @{ Authorization = "Bearer $(& $getAgentToken)" })
+        Read-TestUser $agent
     }
 
     # 13 Blocked sign-in
@@ -215,6 +221,22 @@ try {
         $url = "$login/oauth2/v2.0/authorize?client_id=$($bp.appId)&response_type=code&redirect_uri=$([uri]::EscapeDataString($redirect))&scope=$([uri]::EscapeDataString('https://graph.microsoft.com/User.Read'))"
         $reply = Wait-Browser $url 'EVENT 13: open this link on this computer. Entra should refuse it with AADSTS82018:'
         if ("$($reply.description)" -notmatch 'AADSTS82018') { throw "Expected AADSTS82018, got: $($reply.error) $($reply.description)" }
+    }
+
+    # 15 Inherited permissions: a second agent, created after inheritance is set up. It has no access of its own, so its Graph read works only through inheritance.
+    $onBlueprint.Requires = $bp; $onBlueprint.Activity = 'Update application'
+    Invoke-TestEvent '15a' 'Inheritable application roles set on blueprint' @onBlueprint -Action {
+        Graph PATCH "applications/$($bp.id)/microsoft.graph.agentIdentityBlueprint/inheritablePermissions/00000003-0000-0000-c000-000000000000" @{ inheritableRoles = @{ '@odata.type' = 'microsoft.graph.allAllowedRoles' } }
+    }
+    Invoke-TestEvent '15b' 'Application role assigned to blueprint principal' AuditLogs 'Add app role assignment to service principal' -Requires ($sp -and $graphSp) -ObjectId $sp.id -AppId $bp.appId -Action {
+        Graph POST "servicePrincipals/$($sp.id)/appRoleAssignments" @{ principalId = $sp.id; resourceId = $graphSp; appRoleId = '97235f07-e226-4f63-ace3-39588e11d3a1' }   # User.ReadBasic.All
+    }
+    Invoke-TestEvent '15c' 'Agent identity created with inheritable permissions' AuditLogs 'Add service principal' -Documented -Requires $sp -Action {
+        $script:agent2 = New-Agent "$name-agent2"
+        $script:agent2
+    }
+    Invoke-TestEvent '15d' 'Agent uses inherited permission to read one user' MicrosoftGraphActivityLogs 'GET /users/{id}' -Requires ($agent2 -and $secret -and $user) -ObjectId $user.id -AppId $agent2.appId -Action {
+        Read-TestUser $agent2
     }
 
     # 14 Disable
@@ -225,6 +247,7 @@ try {
 finally {
     # 14 Delete. Always runs, also after an error or Ctrl+C.
     $delete = @{ Category = 'AuditLogs' }
+    if ($agent2) { try { [void](Graph DELETE "servicePrincipals/$($agent2.id)/microsoft.graph.agentIdentity") } catch { Write-Warning "Delete the second agent $($agent2.id) by hand: $(Get-ErrorText $_)" } }
     Invoke-TestEvent '14b' 'Agent identity deleted' @delete -Activity 'Delete service principal' -Documented -Requires $agent -ObjectId $agent.id -AppId $agent.appId -Action { Graph DELETE "servicePrincipals/$($agent.id)/microsoft.graph.agentIdentity" }
     Invoke-TestEvent '14c' 'Blueprint principal deleted' @delete -Activity 'Remove service principal' -Requires $sp -ObjectId $sp.id -AppId $bp.appId -Action { Graph DELETE "servicePrincipals/$($sp.id)/microsoft.graph.agentIdentityBlueprintPrincipal" }
     Invoke-TestEvent '14d' 'Blueprint deleted' @delete -Activity 'Delete application' -Documented -Requires $bp -ObjectId $bp.id -AppId $bp.appId -Action { Graph DELETE "applications/$($bp.id)/microsoft.graph.agentIdentityBlueprint" }

@@ -63,4 +63,4 @@ LEFT JOIN logs l
         AND lower(l.app_id) = lower(e.AppId) AND instr(l.raw, lower(e.ObjectId)) > 0)
  )
 GROUP BY e.EventNo, e.Event, e.event_time, e.LogCategory, e.Result, e.ExpectedActivity, e.ActivityNameStatus, e.Error
-ORDER BY CAST(regexp_extract(e.EventNo, '[0-9]+', 0) AS INT), e.EventNo;
+ORDER BY e.event_time;
