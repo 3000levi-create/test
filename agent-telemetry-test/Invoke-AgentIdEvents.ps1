@@ -1,7 +1,7 @@
 <#
 Triggers Microsoft Entra Agent ID security events once each, in a TEST tenant, and writes a CSV to compare with collected logs.
 All objects are new, named TEST-AgentLog-<time>, and are deleted at the end.
-Two events need a browser on this computer: the admin consent (8) and the blocked sign-in (13).
+One event needs a browser on this computer: the blocked sign-in (13).
 
 Usage: ./Invoke-AgentIdEvents.ps1 -TenantId <test tenant ID>
 Needs: Install-Module Microsoft.Graph.Authentication
@@ -181,13 +181,8 @@ try {
     $onBlueprint.Activity = 'Unknown'
     Invoke-TestEvent '7b' 'Sponsor added to blueprint' @onBlueprint -Action { Graph POST "applications/$($bp.id)/microsoft.graph.agentIdentityBlueprint/sponsors/`$ref" @{ '@odata.id' = "$graph/directoryObjects/$($user.id)" } }
 
-    # 8 Consent and delegated grant
-    Invoke-TestEvent '8a' 'Admin consent to blueprint' AuditLogs 'Consent to application' -Requires $sp -ObjectId $sp.id -AppId $bp.appId -Action {
-        $url = "$login/v2.0/adminconsent?client_id=$($bp.appId)&redirect_uri=$([uri]::EscapeDataString($redirect))&scope=$([uri]::EscapeDataString('https://graph.microsoft.com/User.Read'))"
-        $reply = Wait-Browser $url 'EVENT 8a: open this link on this computer, sign in as an admin and accept:'
-        if ($reply.error) { throw "$($reply.error): $($reply.description)" }
-    }
-    Invoke-TestEvent '8b' 'Delegated permission granted to blueprint principal' AuditLogs 'Add delegated permission grant' -Requires ($sp -and $user -and $graphSp) -ObjectId $sp.id -AppId $bp.appId -Action {
+    # 8 Delegated grant, made directly through Graph without a consent screen
+    Invoke-TestEvent '8' 'Delegated permission granted to blueprint principal' AuditLogs 'Add delegated permission grant' -Requires ($sp -and $user -and $graphSp) -ObjectId $sp.id -AppId $bp.appId -Action {
         Graph POST 'oauth2PermissionGrants' @{ clientId = $sp.id; consentType = 'Principal'; principalId = $user.id; resourceId = $graphSp; scope = 'User.Read' }
     }
 
